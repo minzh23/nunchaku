@@ -24,6 +24,7 @@ def get_pipeline(
     lora_weight: float = 1,
     device: str | torch.device = "cuda",
     pipeline_init_kwargs: dict = {},
+    wmscale_block: int | None = None,
 ) -> FluxPipeline:
     if model_name == "schnell":
         if precision in ["int4", "fp4"]:
@@ -53,7 +54,8 @@ def get_pipeline(
         )
     elif model_name == "schnell_v2":
         transformer = NunchakuFluxTransformer2DModelV2.from_pretrained(
-            f"nunchaku-tech/nunchaku-flux.1-schnell/svdq-{precision}_r32-flux.1-schnell.safetensors"
+            f"nunchaku-tech/nunchaku-flux.1-schnell/svdq-{precision}_r32-flux.1-schnell.safetensors",
+            wmscale_block=wmscale_block,
         )
         pipeline = FluxPipeline.from_pretrained(
             "black-forest-labs/FLUX.1-schnell",
@@ -62,10 +64,20 @@ def get_pipeline(
             **pipeline_init_kwargs,
         )
     elif model_name == "dev":
-        if precision == "int4":
-            transformer = NunchakuFluxTransformer2dModel.from_pretrained(
-                "nunchaku-tech/nunchaku-flux.1-dev/svdq-int4_r32-flux.1-dev.safetensors"
-            )
+        if precision in ["int4", "fp4"]:
+            assert torch.device(device).type == "cuda", "int4 only supported on CUDA devices"
+            if precision == "int4":
+                transformer = NunchakuFluxTransformer2dModel.from_pretrained(
+                    "nunchaku-tech/nunchaku-flux.1-dev/svdq-int4_r32-flux.1-dev.safetensors"
+                )
+            else:
+                assert precision == "fp4"
+                transformer = NunchakuFluxTransformer2DModelV2.from_pretrained(
+                    # "nunchaku-tech/nunchaku-flux.1-dev/svdq-fp4_r32-flux.1-dev.safetensors", precision="fp4",
+                    # "/home/zihanm/nunchaku_dev_block/merged_with_metadata.safetensors", precision="fp4",
+                    "/home/zihanm/nunchaku_dev_block_test/merged_with_metadata.safetensors", precision="fp4",
+                    wmscale_block=wmscale_block,
+                )
             if lora_name not in ["All", "None"]:
                 transformer.update_lora_params(SVDQ_LORA_PATHS[lora_name])
                 transformer.set_lora_strength(lora_weight)

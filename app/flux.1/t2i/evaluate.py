@@ -81,4 +81,9 @@ def main():
 
 
 if __name__ == "__main__":
+    # import debugpy
+    # debugpy.listen(5678)
+    # print("Waiting for debugger to attach...")
+    # debugpy.wait_for_client()
+    # print("Debugger attached")
     main()

@@ -136,3 +136,31 @@ def pack_rotemb(rotemb: torch.Tensor) -> torch.Tensor:
     rotemb = rotemb.contiguous()
     rotemb = rotemb.view(B, M, D)
     return rotemb
+
+def unpack_rotemb(packed: torch.Tensor) -> torch.Tensor:
+    """
+    Unpack rotary embeddings from the CUDA-friendly packed layout back to the canonical
+    (B, M, D//2, 1, 2) layout used by rope(). This is the exact inverse of pack_rotemb().
+
+    Parameters
+    ----------
+    packed : torch.Tensor, shape (B, M, D), dtype float32
+        Packed rotary embedding tensor.
+
+    Returns
+    -------
+    rotemb : torch.Tensor, shape (B, M, D//2, 1, 2), dtype float32
+        Unpacked rotary embedding tensor.
+    """
+    assert packed.dtype == torch.float32
+    assert packed.ndim == 3, "packed must have shape (B, M, D)"
+    B, M, D = packed.shape
+    assert M % 16 == 0
+    assert D % 8 == 0
+
+    x = packed.view(B, M // 16, D // 8, 8, 4, 2, 2)
+    x = x.permute(0, 1, 2, 5, 3, 4, 6)  # invert permute(0,1,2,4,5,3,6)
+    x = x.reshape(B, M // 16, D // 8, 16, 8)
+    x = x.permute(0, 1, 3, 2, 4)        # invert permute(0,1,3,2,4)
+    rotemb = x.reshape(B, M, D // 2, 1, 2)
+    return rotemb

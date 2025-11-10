@@ -164,3 +164,156 @@ class NunchakuAdaLayerNormZeroSingle(AdaLayerNormZeroSingle):
         norm_x = self.norm(x)
         norm_x_scaled = norm_x * scale_msa[:, None] + shift_msa[:, None]
         return norm_x_scaled, gate_msa
+
+
+# ===================== Autograd-wrapped variants =====================
+
+class _AdaLNZeroFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx,
+                x: torch.Tensor,
+                module: NunchakuAdaLayerNormZero,
+                timestep: Optional[torch.Tensor],
+                class_labels: Optional[torch.LongTensor],
+                hidden_dtype: Optional[torch.dtype],
+                emb: Optional[torch.Tensor]):
+        if module.emb is not None:
+            emb = module.emb(timestep, class_labels, hidden_dtype=hidden_dtype)
+        emb = module.linear(module.silu(emb))
+
+        # Split to 6 parts: shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp
+        parts = emb.view(emb.shape[0], -1, 6).permute(2, 0, 1)
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = parts
+
+        norm_x = module.norm(x)
+
+        if module.scale_shift != 0:
+            scale_msa = scale_msa + module.scale_shift
+            scale_mlp = scale_mlp + module.scale_shift
+
+        out = norm_x * scale_msa[:, None] + shift_msa[:, None]
+
+        # Save for backward (only what we need for dx)
+        ctx.save_for_backward(x, scale_msa)
+        # LN params
+        ctx.gamma = getattr(module.norm, 'weight', None)
+        ctx.eps = getattr(module.norm, 'eps', 1e-5)
+
+        # Return same tuple as original forward
+        return out, gate_msa, shift_mlp, scale_mlp, gate_mlp
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        g_out, g_gate_msa, g_shift_mlp, g_scale_mlp, g_gate_mlp = grad_outputs
+
+        x, scale_msa = ctx.saved_tensors
+        gamma = ctx.gamma
+        eps = ctx.eps
+
+        # d(norm_x) from output scale
+        dnorm = g_out * scale_msa[:, None]
+
+        # LayerNorm backward w.r.t x (normalize over last dim)
+        B = x.shape[0]
+        D = x.shape[-1]
+        x2d = x.view(B, D)
+        dnorm2d = dnorm.view(B, D)
+
+        if gamma is None:
+            gamma2d = torch.ones(D, dtype=x.dtype, device=x.device)
+        else:
+            gamma2d = gamma
+
+        mu = x2d.mean(dim=-1, keepdim=True)
+        xmu = x2d - mu
+        var = (xmu.pow(2).mean(dim=-1, keepdim=True))
+        inv_std = (var + eps).rsqrt()
+        x_hat = xmu * inv_std
+
+        g = dnorm2d * gamma2d.view(1, -1)
+        sum_g = g.sum(dim=-1, keepdim=True)
+        sum_gx = (g * x_hat).sum(dim=-1, keepdim=True)
+        dx2d = (g - sum_g / D - x_hat * sum_gx / D) * inv_std
+
+        dx = dx2d.view_as(x)
+
+        # Only propagate gradient to x; others are None
+        return dx, None, None, None, None, None
+
+
+def adaln_zero_autograd(
+    x: torch.Tensor,
+    module: NunchakuAdaLayerNormZero,
+    timestep: Optional[torch.Tensor] = None,
+    class_labels: Optional[torch.LongTensor] = None,
+    hidden_dtype: Optional[torch.dtype] = None,
+    emb: Optional[torch.Tensor] = None,
+):
+    return _AdaLNZeroFunction.apply(x, module, timestep, class_labels, hidden_dtype, emb)
+
+
+class _AdaLNZeroSingleFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx,
+                x: torch.Tensor,
+                module: NunchakuAdaLayerNormZeroSingle,
+                emb: Optional[torch.Tensor]):
+        emb = module.linear(module.silu(emb))
+
+        parts = emb.view(emb.shape[0], -1, 3).permute(2, 0, 1)
+        shift_msa, scale_msa, gate_msa = parts
+
+        if module.scale_shift != 0:
+            scale_msa = scale_msa + module.scale_shift
+
+        norm_x = module.norm(x)
+        out = norm_x * scale_msa[:, None] + shift_msa[:, None]
+
+        ctx.save_for_backward(x, scale_msa)
+        ctx.gamma = getattr(module.norm, 'weight', None)
+        ctx.eps = getattr(module.norm, 'eps', 1e-5)
+
+        return out, gate_msa
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        g_out, g_gate_msa = grad_outputs
+
+        x, scale_msa = ctx.saved_tensors
+        gamma = ctx.gamma
+        eps = ctx.eps
+
+        dnorm = g_out * scale_msa[:, None]
+
+        B = x.shape[0]
+        D = x.shape[-1]
+        x2d = x.view(B, D)
+        dnorm2d = dnorm.view(B, D)
+
+        if gamma is None:
+            gamma2d = torch.ones(D, dtype=x.dtype, device=x.device)
+        else:
+            gamma2d = gamma
+
+        mu = x2d.mean(dim=-1, keepdim=True)
+        xmu = x2d - mu
+        var = (xmu.pow(2).mean(dim=-1, keepdim=True))
+        inv_std = (var + eps).rsqrt()
+        x_hat = xmu * inv_std
+
+        g = dnorm2d * gamma2d.view(1, -1)
+        sum_g = g.sum(dim=-1, keepdim=True)
+        sum_gx = (g * x_hat).sum(dim=-1, keepdim=True)
+        dx2d = (g - sum_g / D - x_hat * sum_gx / D) * inv_std
+
+        dx = dx2d.view_as(x)
+
+        return dx, None, None
+
+
+def adaln_zero_single_autograd(
+    x: torch.Tensor,
+    module: NunchakuAdaLayerNormZeroSingle,
+    emb: Optional[torch.Tensor] = None,
+):
+    return _AdaLNZeroSingleFunction.apply(x, module, emb)

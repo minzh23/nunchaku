@@ -10,6 +10,127 @@ from ..ops.gemv import awq_gemv_w4a16_cuda
 from ..ops.quantize import svdq_quantize_w4a4_act_fuse_lora_cuda
 
 
+class _SVDQW4A4LinearFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        proj_down: torch.Tensor,
+        proj_up: torch.Tensor,
+        bias: torch.Tensor | None,
+        smooth_factor: torch.Tensor,
+        qweight: torch.Tensor,
+        wscales: torch.Tensor,
+        wcscales: torch.Tensor | None,
+        fp4: bool,
+        wtscale: float | None,
+        act_unsigned: bool,
+        pad_size: int,
+        # backward-packed tensors/configs (used only in backward)
+        qweight_bw: torch.Tensor,
+        wscales_bw: torch.Tensor,
+        lora_down_bw: torch.Tensor,
+        lora_up_bw: torch.Tensor,
+        wcscales_bw: torch.Tensor | None,
+    ) -> torch.Tensor:
+        # Quantize activations and compute LoRA down activations
+        quantized_x, ascales, lora_act_out = svdq_quantize_w4a4_act_fuse_lora_cuda(
+            x, lora_down=proj_down, smooth=smooth_factor, fp4=fp4, pad_size=pad_size
+        )
+
+        # GEMM using quantized activations with LoRA up and optional bias
+        output = torch.empty(quantized_x.shape[0], qweight.shape[0], dtype=x.dtype, device=x.device)
+        svdq_gemm_w4a4_cuda(
+            act=quantized_x,
+            wgt=qweight,
+            out=output,
+            ascales=ascales,
+            wscales=wscales,
+            lora_act_in=lora_act_out,
+            lora_up=proj_up,
+            bias=bias,
+            fp4=fp4,
+            alpha=wtscale,
+            wcscales=wcscales,
+            act_unsigned=act_unsigned,
+        )
+
+        # Save for backward: only what dx computation needs (backward-packed params and flags)
+        tensors_to_save = [qweight_bw, wscales_bw, lora_down_bw, lora_up_bw, smooth_factor]
+        if wcscales is not None:
+            tensors_to_save.append(wcscales)
+            ctx.has_wcscales_bw = True
+        else:
+            ctx.has_wcscales_bw = False
+        ctx.save_for_backward(*tensors_to_save)
+        ctx.pad_size = pad_size
+        ctx.fp4 = fp4
+        ctx.wtscale = 1.0 if wtscale is None else wtscale
+        ctx.act_unsigned = act_unsigned
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        saved = ctx.saved_tensors
+        if ctx.has_wcscales_bw:
+            qweight_bw, wscales_bw, lora_down_bw, lora_up_bw, smooth_factor, wcscales_bw = saved
+        else:
+            qweight_bw, wscales_bw, lora_down_bw, lora_up_bw, smooth_factor = saved
+            wcscales_bw = None
+
+        # 1) Quantize grad_output with backward LoRA-down to get packed grad act and LoRA-intermediate for backward
+        grad_output = grad_output.contiguous().clone()
+        lora_up_bw = lora_up_bw.contiguous().clone()
+        dummy_smooth = torch.ones(grad_output.shape[1], dtype=grad_output.dtype, device=grad_output.device)
+        qgrad, ascales_bw, lora_act_bw = svdq_quantize_w4a4_act_fuse_lora_cuda(
+            grad_output,
+            lora_down=lora_up_bw,
+            smooth=dummy_smooth,
+            fp4=ctx.fp4,
+            pad_size=ctx.pad_size,
+        )
+
+        # 2) Use original GEMM kernel with backward-packed weights/scales to compute dx directly into an output buffer
+        grad_x = torch.empty(qgrad.shape[0], qweight_bw.shape[0], dtype=grad_output.dtype, device=grad_output.device)
+        wcscales_bw = torch.full((smooth_factor.shape[0],), wcscales_bw.mean().item(), dtype=wcscales_bw.dtype, device=wcscales_bw.device)
+        svdq_gemm_w4a4_cuda(
+            act=qgrad,
+            wgt=qweight_bw,
+            out=grad_x,
+            ascales=ascales_bw,
+            wscales=wscales_bw,
+            lora_act_in=lora_act_bw,
+            lora_up=lora_down_bw,
+            bias=None,
+            fp4=ctx.fp4,
+            alpha=ctx.wtscale,
+            wcscales=wcscales_bw / smooth_factor,
+            act_unsigned=ctx.act_unsigned,
+        )
+
+        return (
+            grad_x,  # x
+            None,    # proj_down
+            None,    # proj_up
+            None,    # bias
+            None,    # smooth_factor
+            None,    # qweight
+            None,    # wscales
+            None,    # wcscales
+            None,    # fp4
+            None,    # wtscale
+            None,    # act_unsigned
+            None,    # pad_size
+            None,    # qweight_bw
+            None,    # wscales_bw
+            None,    # lora_down_bw
+            None,    # lora_up_bw
+            None,    # wcscales_bw
+        )
+
+
+# Removed thin wrapper to keep a single, drop-in linear with backward support.
+
 class SVDQW4A4Linear(nn.Module):
     """
     `SVDQuant <paper_svdquant_>`_ W4A4 quantized linear layer.
@@ -273,6 +394,166 @@ class SVDQW4A4Linear(nn.Module):
             f"rank={self.rank}, precision={self.precision}, act_unsigned={self.act_unsigned})"
         )
 
+
+class SVDQW4A4LinearAutograd(nn.Module):
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        rank: int = 32,
+        bias: bool = True,
+        precision: str = "int4",
+        act_unsigned: bool = False,
+        torch_dtype: torch.dtype = torch.bfloat16,
+        device: str | torch.device | None = None,
+        pad_size: int = 256,
+        qweight_bw: torch.Tensor | None = None,
+        wscales_bw: torch.Tensor | None = None,
+        lora_down_bw: torch.Tensor | None = None,
+        lora_up_bw: torch.Tensor | None = None,
+        wcscales_bw: torch.Tensor | None = None,
+    ):
+        super(SVDQW4A4LinearAutograd, self).__init__()
+        if device is None:
+            device = torch.device("cpu")
+        self.in_features = in_features
+        self.out_features = out_features
+        self.rank = rank
+
+        self.precision = precision
+        self.torch_dtype = torch_dtype
+        self.pad_size = pad_size
+
+        if precision == "nvfp4":
+            self.group_size = 16
+        elif precision == "int4":
+            self.group_size = 64
+        else:
+            raise ValueError(f"Invalid precision: {precision}")
+
+        # 前向所需参数（与原实现一致）
+        self.qweight = nn.Parameter(
+            torch.empty(out_features, in_features // 2, dtype=torch.int8, device=device), requires_grad=False
+        )
+        self.bias = (
+            nn.Parameter(torch.empty(out_features, dtype=torch_dtype, device=device), requires_grad=True)
+            if bias
+            else None
+        )
+
+        self.wscales = nn.Parameter(
+            torch.empty(
+                in_features // self.group_size,
+                out_features,
+                dtype=torch_dtype if precision == "int4" else torch.float8_e4m3fn,
+                device=device,
+            ),
+            requires_grad=False,
+        )
+        self.smooth_factor = nn.Parameter(
+            torch.empty(in_features, dtype=torch_dtype, device=device), requires_grad=False
+        )
+        self.smooth_factor_orig = nn.Parameter(
+            torch.empty(in_features, dtype=torch_dtype, device=device), requires_grad=False
+        )
+
+        self.proj_down = nn.Parameter(torch.empty(in_features, rank, dtype=torch_dtype, device=device))
+        self.proj_up = nn.Parameter(torch.empty(out_features, rank, dtype=torch_dtype, device=device))
+
+        if precision == "nvfp4":
+            self.wcscales = nn.Parameter(
+                torch.ones(out_features, dtype=torch_dtype, device=device), requires_grad=False
+            )
+            self.wtscale = 1.0
+        else:
+            self.wtscale = None
+            self.wcscales = None
+
+        self.act_unsigned = act_unsigned
+
+        if qweight_bw is not None:
+            self.register_buffer("qweight_bw", qweight_bw)
+        else:
+            self.register_buffer(
+                "qweight_bw",
+                torch.empty(self.in_features, self.out_features // 2, dtype=torch.int8, device=device),
+            )
+
+        ws_bw_dtype = torch.float8_e4m3fn if self.precision == "nvfp4" else self.torch_dtype
+        if wscales_bw is not None:
+            self.register_buffer("wscales_bw", wscales_bw)
+        else:
+            self.register_buffer(
+                "wscales_bw",
+                torch.empty(self.out_features // self.group_size, self.in_features, dtype=ws_bw_dtype, device=device),
+            )
+        if lora_down_bw is not None:
+            self.register_buffer("lora_down_bw", lora_down_bw)
+        else:
+            self.register_buffer(
+                "lora_down_bw", torch.empty(self.in_features, self.rank, dtype=self.torch_dtype, device=device)
+            )
+        if lora_up_bw is not None:
+            self.register_buffer("lora_up_bw", lora_up_bw)
+        else:
+            self.register_buffer(
+                "lora_up_bw", torch.empty(self.out_features, self.rank, dtype=self.torch_dtype, device=device)
+            )
+        # Optional per-channel backward wcscales; keep None by default
+        if wcscales_bw is not None:
+            self.register_buffer("wcscales_bw", wcscales_bw)
+        else:
+            self.register_buffer("wcscales_bw", None)
+
+    @classmethod
+    def from_linear(cls, linear: nn.Linear, **kwargs):
+        in_features = kwargs.pop("in_features", linear.in_features)
+        return cls(
+            in_features=in_features,
+            out_features=linear.out_features,
+            bias=linear.bias is not None,
+            torch_dtype=linear.weight.dtype,
+            device=linear.weight.device,
+            **kwargs,
+        )
+
+    def forward(self, x: torch.Tensor, output: torch.Tensor | None = None) -> torch.Tensor:
+        if self.qweight_bw is None or self.wscales_bw is None or self.lora_down_bw is None or self.lora_up_bw is None:
+            raise RuntimeError("Backward-packed tensors (qweight_bw/wscales_bw/lora_down_bw/lora_up_bw) must be set.")
+
+        batch_size, seq_len, channels = x.shape
+        x = x.reshape(batch_size * seq_len, channels)
+
+        output = _SVDQW4A4LinearFunction.apply(
+            x,
+            self.proj_down,
+            self.proj_up,
+            self.bias,
+            self.smooth_factor,
+            self.qweight,
+            self.wscales,
+            self.wcscales,
+            self.precision == "nvfp4",
+            self.wtscale,
+            self.act_unsigned,
+            self.pad_size,
+            # backward-packed
+            self.qweight_bw,
+            self.wscales_bw,
+            self.lora_down_bw,
+            self.lora_up_bw,
+            self.wcscales_bw,
+        )
+        output = output.reshape(batch_size, seq_len, -1)
+        return output
+
+
+    def __repr__(self):
+        return (
+            f"SVDQW4A4LinearAutograd(in_features={self.in_features}, out_features={self.out_features}, "
+            f"rank={self.rank}, precision={self.precision}, act_unsigned={self.act_unsigned})"
+        )
 
 class AWQW4A16Linear(nn.Module):
     """

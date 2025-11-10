@@ -74,8 +74,8 @@ def get_pipeline(
                 assert precision == "fp4"
                 transformer = NunchakuFluxTransformer2DModelV2.from_pretrained(
                     # "nunchaku-tech/nunchaku-flux.1-dev/svdq-fp4_r32-flux.1-dev.safetensors", precision="fp4",
-                    # "/home/zihanm/nunchaku_dev_block/merged_with_metadata.safetensors", precision="fp4",
-                    "/home/zihanm/nunchaku_dev_block_test/merged_with_metadata.safetensors", precision="fp4",
+                    "/home/zihanm/nunchaku_dev_block/merged_with_metadata.safetensors", precision="fp4",
+                    # "/home/zihanm/nunchaku_dev_block_test/merged_with_metadata.safetensors", precision="fp4",
                     wmscale_block=wmscale_block,
                 )
             if lora_name not in ["All", "None"]:

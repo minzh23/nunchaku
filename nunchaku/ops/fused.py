@@ -9,6 +9,207 @@ from nunchaku.models.linear import SVDQW4A4Linear
 
 from ..utils import ceil_divide
 from .gemm import svdq_gemm_w4a4_cuda
+from .quantize import svdq_quantize_w4a4_act_fuse_lora_cuda
+from nunchaku.models.embeddings import unpack_rotemb
+
+HEAD_DIM = 128  # must match EpilogueRMSNormRope::HEAD_DIM
+
+
+class _FusedQKVNormRotaryFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,                  # (B, S, C_in)
+        proj: SVDQW4A4Linear,
+        norm_q: RMSNorm | None,
+        norm_k: RMSNorm | None,
+        rotary_emb: torch.Tensor | None,
+        attn_tokens: int,
+        packed: bool,
+        out_q: torch.Tensor | None,
+        out_k: torch.Tensor | None,
+        out_v: torch.Tensor | None,
+    ):
+        B, S, C_in = x.shape
+        xs = x.reshape(B * S, C_in)
+        qx, ascales, lora_act = proj.quantize(xs)
+
+        if not packed:
+            out = torch.empty(B * S, proj.out_features, dtype=xs.dtype, device=xs.device)
+            svdq_gemm_w4a4_cuda(
+                act=qx,
+                wgt=proj.qweight,
+                out=out,
+                ascales=ascales,
+                wscales=proj.wscales,
+                lora_act_in=lora_act,
+                lora_up=proj.proj_up,
+                bias=proj.bias,
+                fp4=proj.precision == "nvfp4",
+                alpha=proj.wtscale,
+                wcscales=proj.wcscales,
+                norm_q=(norm_q.weight if norm_q is not None else None),
+                norm_k=(norm_k.weight if norm_k is not None else None),
+                rotary_emb=rotary_emb,
+            )
+            outputs = out.reshape(B, S, -1)
+        else:
+            assert out_q is not None and out_k is not None and out_v is not None
+            svdq_gemm_w4a4_cuda(
+                act=qx,
+                wgt=proj.qweight,
+                ascales=ascales,
+                wscales=proj.wscales,
+                lora_act_in=lora_act,
+                lora_up=proj.proj_up,
+                bias=proj.bias,
+                fp4=proj.precision == "nvfp4",
+                alpha=proj.wtscale,
+                wcscales=proj.wcscales,
+                norm_q=(norm_q.weight if norm_q is not None else None),
+                norm_k=(norm_k.weight if norm_k is not None else None),
+                rotary_emb=rotary_emb,
+                out_q=out_q,
+                out_k=out_k,
+                out_v=out_v,
+                attn_tokens=attn_tokens,
+            )
+            outputs = (out_q, out_k, out_v)
+
+        # Save for backward (minimal)
+        ctx.save_for_backward(xs)
+        ctx.proj = proj
+        ctx.norm_q = norm_q
+        ctx.norm_k = norm_k
+        ctx.rotary_emb = rotary_emb
+        ctx.attn_tokens = attn_tokens
+        ctx.eps = 1e-6
+        ctx.packed = packed
+
+        return outputs
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        xs, = ctx.saved_tensors
+        proj: SVDQW4A4Linear = ctx.proj
+        norm_q: RMSNorm | None = ctx.norm_q
+        norm_k: RMSNorm | None = ctx.norm_k
+        rotary_emb = ctx.rotary_emb
+        eps = ctx.eps
+
+        if not ctx.packed:
+            grad_output = grad_outputs[0]
+            B, S, _ = grad_output.shape
+            N = B * S
+            go = grad_output.reshape(N, -1)
+        else:
+            raise NotImplementedError("packed=True backward for fused_qkv_norm_rottary is not implemented yet; use non-packed output path")
+
+        # Recompute pre-epilogue GEMM outputs (raw_y) without norm/rope
+        qx, ascales, lora_act = proj.quantize(xs)
+        raw_y = torch.empty(N, proj.out_features, dtype=xs.dtype, device=xs.device)
+        svdq_gemm_w4a4_cuda(
+            act=qx,
+            wgt=proj.qweight,
+            out=raw_y,
+            ascales=ascales,
+            wscales=proj.wscales,
+            lora_act_in=lora_act,
+            lora_up=proj.proj_up,
+            bias=proj.bias,
+            fp4=proj.precision == "nvfp4",
+            alpha=proj.wtscale,
+            wcscales=proj.wcscales,
+        )
+
+        # Split heads as [N, H, 3, D]
+        assert raw_y.shape[1] % (3 * HEAD_DIM) == 0, "out_features must be multiple of 3*HEAD_DIM"
+        num_heads = raw_y.shape[1] // (3 * HEAD_DIM)
+        raw_y = raw_y.view(N, 3, num_heads, HEAD_DIM)
+        go = go.view(N, 3, num_heads, HEAD_DIM)
+
+        # Inverse RoPE for Q and K if rotary_emb provided
+        def inv_rope(grad, cos, sin):
+            g_even = grad[..., 0::2]  # (..., D//2)
+            g_odd  = grad[..., 1::2]  # (..., D//2)
+            # 逆旋转 = [[cos, sin], [-sin, cos]] @ [g_even, g_odd]
+            rx = g_even * cos + g_odd * sin
+            ry = -g_even * sin + g_odd * cos
+            out = torch.empty_like(grad)
+            out[..., 0::2] = rx
+            out[..., 1::2] = ry
+            return out
+
+        rotemb_unpacked = unpack_rotemb(rotary_emb)
+        cos = rotemb_unpacked[..., 1]
+        sin = rotemb_unpacked[..., 0]
+
+        go[:, 0, :, :] = inv_rope(go[:, 0, :, :], cos, sin)
+        go[:, 1, :, :] = inv_rope(go[:, 1, :, :], cos, sin)
+
+        # RMSNorm backward for Q & K: y = inv_rms * (gamma ⊙ x)
+        def rmsnorm_bwd(gy, x, gamma):
+            # gy, x: [N, H, D]; gamma: [D]
+            if gamma is None:
+                gamma = torch.ones(HEAD_DIM, dtype=x.dtype, device=x.device)
+            g = gy * gamma.view(1, 1, -1)
+            inv_rms = (x.pow(2).mean(dim=-1, keepdim=True) + eps) .rsqrt()
+            x_mu = x * inv_rms  # not used, but keep for clarity
+            coeff = (g * x).mean(dim=-1, keepdim=True) * (inv_rms.pow(2))
+            dx = inv_rms * (g - coeff * x)
+            return dx
+
+        qx_pre = raw_y[:, 0, :, :]
+        kx_pre = raw_y[:, 1, :, :]
+        v_pre = raw_y[:, 2, :, :]
+
+        go_q = go[:, 0, :, :]
+        go_k = go[:, 1, :, :]
+        go_v = go[:, 2, :, :]
+
+        dx_q = rmsnorm_bwd(go_q, qx_pre, (norm_q.weight if norm_q is not None else None))
+        dx_k = rmsnorm_bwd(go_k, kx_pre, (norm_k.weight if norm_k is not None else None))
+        dx_v = go_v
+
+        dY = torch.stack([dx_q, dx_k, dx_v], dim=1).reshape(N, num_heads * 3 * HEAD_DIM)
+
+        # Compute dx via backward quant+gemm (LoRA fused path), using backward-packed buffers on proj
+        required = [
+            getattr(proj, "qweight_bw", None),
+            getattr(proj, "wscales_bw", None),
+            getattr(proj, "lora_down_bw", None),
+            getattr(proj, "lora_up_bw", None),
+        ]
+        if any(t is None for t in required):
+            raise RuntimeError("proj missing backward-packed buffers: qweight_bw/wscales_bw/lora_down_bw/lora_up_bw")
+
+        qgrad, ascales_bw, lora_act_bw = svdq_quantize_w4a4_act_fuse_lora_cuda(
+            dY, lora_down=proj.lora_down_bw, smooth=None, fp4=proj.precision == "nvfp4", pad_size=256
+        )
+
+        wcscales_bw = getattr(proj, "wcscales_bw", None)
+        dx = torch.empty(N, proj.in_features, dtype=xs.dtype, device=xs.device)
+        svdq_gemm_w4a4_cuda(
+            act=qgrad,
+            wgt=proj.qweight_bw,
+            out=dx,
+            ascales=ascales_bw,
+            wscales=proj.wscales_bw,
+            lora_act_in=lora_act_bw,
+            lora_up=proj.lora_up_bw,
+            bias=None,
+            fp4=proj.precision == "nvfp4",
+            alpha=proj.wtscale if proj.wtscale is not None else 1.0,
+            wcscales=wcscales_bw,
+            act_unsigned=False,
+        )
+
+        dx = dx.view(B, S, -1)
+
+        if not ctx.packed:
+            return dx, None, None, None, None, None, None, None, None
+        else:
+            return dx, None, None, None, None, None, None, None, None
 
 
 def fused_gelu_mlp(x: torch.Tensor, fc1: SVDQW4A4Linear, fc2: SVDQW4A4Linear, pad_size: int = 256) -> torch.Tensor:
@@ -176,3 +377,33 @@ def fused_qkv_norm_rottary(
         )
         output = output.view(batch_size, seq_len, -1)
         return output
+
+
+def fused_qkv_norm_rottary_autograd(
+    x: torch.Tensor,
+    proj: SVDQW4A4Linear,
+    norm_q: RMSNorm | None = None,
+    norm_k: RMSNorm | None = None,
+    rotary_emb: torch.Tensor | None = None,
+    output: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    attn_tokens: int = 0,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Autograd-enabled duplicate of fused_qkv_norm_rottary. Forward保持与原实现一致；
+    Backward在Python里解epilogue（逆RoPE、RMSNorm反向、packed解包），随后复用量化+GEMM计算dx。
+    """
+    if isinstance(output, tuple) and output is not None:
+        assert len(output) == 3
+        out_q, out_k, out_v = output
+        yq, yk, yv = _FusedQKVNormRotaryFunction.apply(
+            x, proj, norm_q, norm_k, rotary_emb, attn_tokens, True, out_q, out_k, out_v
+        )
+        return yq, yk, yv
+    else:
+        y = _FusedQKVNormRotaryFunction.apply(
+            x, proj, norm_q, norm_k, rotary_emb, attn_tokens, False, None, None, None
+        )
+        if output is not None:
+            output.copy_(y)
+            return output
+        return y

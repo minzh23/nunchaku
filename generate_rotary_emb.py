@@ -109,3 +109,60 @@ torch.save(rotary_emb_img, output_path_img)
 print(f"Also saved packed rotary_emb_txt to: {output_path_txt}")
 print(f"Also saved packed rotary_emb_img to: {output_path_img}")
 
+# Generate identity matrix version (no rotation)
+# For identity matrix: sin=0.0, cos=1.0
+print("\n" + "="*60)
+print("Generating identity matrix version (no rotation)...")
+print("="*60)
+
+# Create identity rotary embedding: shape (B, M, D//2, 1, 2)
+# where [..., 0] = sin = 0.0, [..., 1] = cos = 1.0
+total_seq_len = txt_seq_len + img_seq_len
+identity_rotary_emb = torch.zeros(1, total_seq_len, head_dim // 2, 1, 2, dtype=torch.float32)
+identity_rotary_emb[..., 0] = 0.0  # sin = 0.0
+identity_rotary_emb[..., 1] = 1.0  # cos = 1.0
+
+print(f"identity_rotary_emb shape (before batch expansion): {identity_rotary_emb.shape}")
+
+# Split into txt and img parts
+identity_rotary_emb_txt = identity_rotary_emb[:, :txt_seq_len, ...]
+identity_rotary_emb_img = identity_rotary_emb[:, txt_seq_len:, ...]
+identity_rotary_emb_single = identity_rotary_emb
+
+# Expand to batch_size=2 by repeating
+identity_rotary_emb_txt = identity_rotary_emb_txt.repeat(batch_size, 1, 1, 1, 1)
+identity_rotary_emb_img = identity_rotary_emb_img.repeat(batch_size, 1, 1, 1, 1)
+identity_rotary_emb_single = identity_rotary_emb_single.repeat(batch_size, 1, 1, 1, 1)
+
+print(f"identity_rotary_emb_txt shape (after batch expansion): {identity_rotary_emb_txt.shape}")
+print(f"identity_rotary_emb_img shape (after batch expansion): {identity_rotary_emb_img.shape}")
+
+# Pad and pack for kernel version
+identity_rotary_emb_txt_padded = pad_tensor(identity_rotary_emb_txt, 256, 1)
+identity_rotary_emb_img_padded = pad_tensor(identity_rotary_emb_img, 256, 1)
+identity_rotary_emb_single_padded = pad_tensor(identity_rotary_emb_single, 256, 1)
+
+# Pack
+identity_rotary_emb_txt = pack_rotemb(identity_rotary_emb_txt_padded)
+identity_rotary_emb_img = pack_rotemb(identity_rotary_emb_img_padded)
+identity_rotary_emb_single = pack_rotemb(identity_rotary_emb_single_padded)
+
+print(f"\nidentity_rotary_emb_txt shape (after pack): {identity_rotary_emb_txt.shape}")
+print(f"identity_rotary_emb_img shape (after pack): {identity_rotary_emb_img.shape}")
+print(f"identity_rotary_emb_single shape (after pack): {identity_rotary_emb_single.shape}")
+
+# Save the packed identity rotary embedding
+output_path_identity = os.path.join(os.path.dirname(__file__), "rotary_emb_identity.pt")
+torch.save(identity_rotary_emb_single, output_path_identity)
+print(f"\nSaved packed identity rotary embedding to: {output_path_identity}")
+print(f"Shape: {identity_rotary_emb_single.shape}")
+print(f"Dtype: {identity_rotary_emb_single.dtype}")
+
+# Also save txt and img separately for reference (packed versions)
+output_path_identity_txt = os.path.join(os.path.dirname(__file__), "rotary_emb_identity_txt.pt")
+output_path_identity_img = os.path.join(os.path.dirname(__file__), "rotary_emb_identity_img.pt")
+torch.save(identity_rotary_emb_txt, output_path_identity_txt)
+torch.save(identity_rotary_emb_img, output_path_identity_img)
+print(f"Also saved packed identity_rotary_emb_txt to: {output_path_identity_txt}")
+print(f"Also saved packed identity_rotary_emb_img to: {output_path_identity_img}")
+

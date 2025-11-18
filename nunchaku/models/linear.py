@@ -37,6 +37,9 @@ class _SVDQW4A4LinearFunction(torch.autograd.Function):
         quantized_x, ascales, lora_act_out = svdq_quantize_w4a4_act_fuse_lora_cuda(
             x, lora_down=proj_down, smooth=smooth_factor, fp4=fp4, pad_size=pad_size
         )
+        # from unpack import unpack_scale, unpack_weight
+        # unpacked_ascales = unpack_scale(ascales.to(torch.bfloat16), ascales.shape[1], 16)
+        # print(f"unpacked_ascales: {unpacked_ascales}, shape: {unpacked_ascales.shape}")
 
         # GEMM using quantized activations with LoRA up and optional bias
         output = torch.empty(quantized_x.shape[0], qweight.shape[0], dtype=x.dtype, device=x.device)

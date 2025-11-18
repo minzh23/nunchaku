@@ -330,6 +330,7 @@ class ActivationQuantSTE(torch.autograd.Function):
         if is_nvfp4:
             # Directly convert to float8 without double quantization
             quantized_oscales_fp8 = oscales.to(torch.float8_e4m3fn)
+            # print(f"quantized_oscales_fp8: {quantized_oscales_fp8.T}, shape: {quantized_oscales_fp8.T.shape}")
             # Set meta_scale to 1.0 to skip scaling in unquantize
             meta_scale_fp32 = torch.tensor(1.0, dtype=torch.float32, device=oscales.device)
             dq_tuple = (quantized_oscales_fp8, meta_scale_fp32)
@@ -540,6 +541,70 @@ def get_1d_rotary_pos_embed(
         freqs_cis = torch.polar(torch.ones_like(freqs), freqs)  # complex64     # [S, D/2]
         return freqs_cis
 
+def python_rope(query, key, value, position_ids, axes_dim, theta, head_dim, seq_len):
+    if position_ids is None:
+        # Generate sequential 1D positions [0, 1, ..., seq_len-1]
+        ids = torch.arange(seq_len, device=query.device, dtype=torch.float32).unsqueeze(-1)  # [S, 1]
+        axes_dim = [head_dim]  # Single axis with full head_dim
+    else:
+        # Use provided position_ids
+        if position_ids.dim() == 1:
+            # [S] -> convert to [S, 1] for single axis
+            ids = position_ids.float().unsqueeze(-1)  # [S, 1]
+            if axes_dim is None:
+                axes_dim = [head_dim]
+        elif position_ids.dim() == 2:
+            # Could be [B, S] (1D) or [S, n_axes] (multi-axis)
+            if position_ids.shape[1] == seq_len and position_ids.shape[0] != seq_len:
+                # [B, S] - 1D position encoding
+                ids = position_ids[0].float().unsqueeze(-1)  # [S, 1]
+                if axes_dim is None:
+                    axes_dim = [head_dim]
+            else:
+                # [S, n_axes] - multi-axis position encoding
+                ids = position_ids.float()
+                if axes_dim is None:
+                    n_axes = ids.shape[-1]
+                    axes_dim = [head_dim // n_axes] * n_axes
+        elif position_ids.dim() == 3:
+            # [B, S, n_axes] - multi-axis position encoding
+            ids = position_ids[0].float()  # [S, n_axes]
+            if axes_dim is None:
+                n_axes = ids.shape[-1]
+                axes_dim = [head_dim // n_axes] * n_axes
+        else:
+            raise ValueError(f"position_ids must have 1, 2, or 3 dimensions, got {position_ids.dim()}")
+    
+    # Determine dtype based on device (following FluxPosEmbed logic)
+    is_mps = query.device.type == "mps"
+    is_npu = query.device.type == "npu"
+    freqs_dtype = torch.float32 if (is_mps or is_npu) else torch.float64
+    
+    # Generate rotary embedding for each axis and concatenate (following FluxPosEmbed.forward)
+    n_axes = ids.shape[-1]
+    cos_out = []
+    sin_out = []
+    pos = ids.float()
+    for i in range(n_axes):
+        cos, sin = get_1d_rotary_pos_embed(
+            dim=axes_dim[i],
+            pos=pos[:, i],
+            theta=theta,
+            repeat_interleave_real=True,
+            use_real=True,
+            freqs_dtype=freqs_dtype,
+        )
+        cos_out.append(cos)
+        sin_out.append(sin)
+    freqs_cos = torch.cat(cos_out, dim=-1).to(query.device)  # [S, head_dim]
+    freqs_sin = torch.cat(sin_out, dim=-1).to(query.device)  # [S, head_dim]
+    
+    # Apply rotary embedding (expects [B, S, heads, head_dim] with sequence_dim=1)
+    image_rotary_emb = (freqs_cos, freqs_sin)
+    query = apply_rotary_emb(query, image_rotary_emb, sequence_dim=1)
+    key = apply_rotary_emb(key, image_rotary_emb, sequence_dim=1)
+    return query, key, value
+
 def process_qkv_with_rope(
     to_qkv,
     hidden_states: torch.Tensor,
@@ -597,68 +662,7 @@ def process_qkv_with_rope(
     
     # Generate and apply rotary embedding if needed
     if use_rope:
-        # Generate rotary embedding using FluxPosEmbed logic
-        if position_ids is None:
-            # Generate sequential 1D positions [0, 1, ..., seq_len-1]
-            ids = torch.arange(seq_len, device=hidden_states.device, dtype=torch.float32).unsqueeze(-1)  # [S, 1]
-            axes_dim = [head_dim]  # Single axis with full head_dim
-        else:
-            # Use provided position_ids
-            if position_ids.dim() == 1:
-                # [S] -> convert to [S, 1] for single axis
-                ids = position_ids.float().unsqueeze(-1)  # [S, 1]
-                if axes_dim is None:
-                    axes_dim = [head_dim]
-            elif position_ids.dim() == 2:
-                # Could be [B, S] (1D) or [S, n_axes] (multi-axis)
-                if position_ids.shape[1] == seq_len and position_ids.shape[0] != seq_len:
-                    # [B, S] - 1D position encoding
-                    ids = position_ids[0].float().unsqueeze(-1)  # [S, 1]
-                    if axes_dim is None:
-                        axes_dim = [head_dim]
-                else:
-                    # [S, n_axes] - multi-axis position encoding
-                    ids = position_ids.float()
-                    if axes_dim is None:
-                        n_axes = ids.shape[-1]
-                        axes_dim = [head_dim // n_axes] * n_axes
-            elif position_ids.dim() == 3:
-                # [B, S, n_axes] - multi-axis position encoding
-                ids = position_ids[0].float()  # [S, n_axes]
-                if axes_dim is None:
-                    n_axes = ids.shape[-1]
-                    axes_dim = [head_dim // n_axes] * n_axes
-            else:
-                raise ValueError(f"position_ids must have 1, 2, or 3 dimensions, got {position_ids.dim()}")
-        
-        # Determine dtype based on device (following FluxPosEmbed logic)
-        is_mps = hidden_states.device.type == "mps"
-        is_npu = hidden_states.device.type == "npu"
-        freqs_dtype = torch.float32 if (is_mps or is_npu) else torch.float64
-        
-        # Generate rotary embedding for each axis and concatenate (following FluxPosEmbed.forward)
-        n_axes = ids.shape[-1]
-        cos_out = []
-        sin_out = []
-        pos = ids.float()
-        for i in range(n_axes):
-            cos, sin = get_1d_rotary_pos_embed(
-                dim=axes_dim[i],
-                pos=pos[:, i],
-                theta=theta,
-                repeat_interleave_real=True,
-                use_real=True,
-                freqs_dtype=freqs_dtype,
-            )
-            cos_out.append(cos)
-            sin_out.append(sin)
-        freqs_cos = torch.cat(cos_out, dim=-1).to(hidden_states.device)  # [S, head_dim]
-        freqs_sin = torch.cat(sin_out, dim=-1).to(hidden_states.device)  # [S, head_dim]
-        
-        # Apply rotary embedding (expects [B, S, heads, head_dim] with sequence_dim=1)
-        image_rotary_emb = (freqs_cos, freqs_sin)
-        query = apply_rotary_emb(query, image_rotary_emb, sequence_dim=1)
-        key = apply_rotary_emb(key, image_rotary_emb, sequence_dim=1)
+        python_rope(query, key, value, position_ids, axes_dim, theta, head_dim, seq_len)
 
     query = query.view(batch_size, seq_len, -1)
     key = key.view(batch_size, seq_len, -1)

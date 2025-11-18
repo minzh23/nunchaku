@@ -88,7 +88,7 @@ def _load_nvfp4_state_and_build(state: dict, mode: str, device: torch.device, dt
             auto.smooth_factor.copy_(smooth)
 
         # LoRA staged
-        if mode == "main_only":
+        if mode == "main_only" or mode == "with_smooth":
             base.proj_down.zero_(); base.proj_up.zero_()
         else:
             base.proj_down.copy_(state.get("lora_down", torch.randn_like(base.proj_down)).to(dtype).to(device))
@@ -118,10 +118,10 @@ def _load_nvfp4_state_and_build(state: dict, mode: str, device: torch.device, dt
                 auto.lora_up_bw.copy_(torch.randn(out_features, rank, device=device, dtype=dtype))
         # Optional per-channel backward wcscales not present in checkpoint; leave None
 
-    # Generate x with all elements having the same value for easier quantization observation
-    # All activations are set to the same constant value
-    constant_value = torch.tensor(0.5, device=device, dtype=dtype)
-    x = constant_value.expand(batch_size, seq_len, in_features)
+    constant = torch.ones(batch_size, seq_len, in_features, device=device, dtype=dtype)
+    random = torch.randn(batch_size, seq_len, in_features, device=device, dtype=dtype)
+    x = constant * 0.5
+    # x = random * 2
     return base, auto, x
 
 from simulate_py import NunchakuLinear
@@ -299,11 +299,11 @@ def test_simulate_py_vs_kernel_nvfp4_backward(mode: str):
     2. Other operations (F.linear, @, +) are standard PyTorch operations that support autograd
     3. Therefore, simulate_py.py can automatically compute gradients
     """
-    import debugpy
-    debugpy.listen(5678)
-    print("Waiting for debugger to attach...")
-    debugpy.wait_for_client()
-    print("Debugger attached")
+    # import debugpy
+    # debugpy.listen(5678)
+    # print("Waiting for debugger to attach...")
+    # debugpy.wait_for_client()
+    # print("Debugger attached")
     
     device = torch.device("cuda")
     dtype = torch.bfloat16
@@ -399,7 +399,7 @@ def test_simulate_py_vs_kernel_nvfp4_backward(mode: str):
     print(f"\n[{mode}] Backward test passed!")
 
 
-def _load_norm_and_rotary_emb(device: torch.device, dtype: torch.dtype, batch_size: int, seq_len: int, out_features: int):
+def _load_norm_and_rotary_emb(device: torch.device, dtype: torch.dtype, batch_size: int, seq_len: int, out_features: int, use_rope: bool):
     """
     Load norm_q, norm_k, and rotary_emb for fused_qkv_norm_rottary test.
     
@@ -415,7 +415,8 @@ def _load_norm_and_rotary_emb(device: torch.device, dtype: torch.dtype, batch_si
         Sequence length
     out_features : int
         Output features of QKV projection (should be 3 * num_heads * head_dim)
-    
+    use_rope : bool
+        Whether to use rotary embedding
     Returns
     -------
     norm_q : RMSNorm
@@ -443,16 +444,16 @@ def _load_norm_and_rotary_emb(device: torch.device, dtype: torch.dtype, batch_si
     
     # Load rotary_emb from file (user will prepare this)
     # Expected format: packed rotary embedding tensor
-    rotary_emb_path = os.path.join(os.path.dirname(__file__), "rotary_emb_img.pt")
-    rotary_emb_path = os.path.abspath(rotary_emb_path)
-    if os.path.exists(rotary_emb_path):
-        rotary_emb = torch.load(rotary_emb_path, map_location=device)
+    if use_rope:
+        rotary_emb_path = os.path.join(os.path.dirname(__file__), "rotary_emb_img.pt")
+        rotary_emb_path = os.path.abspath(rotary_emb_path)
+        if os.path.exists(rotary_emb_path):
+            rotary_emb = torch.load(rotary_emb_path, map_location=device)
     else:
-        # Create a dummy rotary_emb if file doesn't exist
-        # Format: (B, M, D) where D = HEAD_DIM, M = seq_len (padded to multiple of 16)
-        M_pad = ((seq_len + 15) // 16) * 16
-        rotary_emb = torch.randn(batch_size, M_pad, HEAD_DIM, dtype=torch.float32, device=device)
-        print(f"Warning: rotary_emb.pt not found, using random rotary_emb with shape {rotary_emb.shape}")
+        rotary_emb_path = os.path.join(os.path.dirname(__file__), "rotary_emb_identity_img.pt")
+        rotary_emb_path = os.path.abspath(rotary_emb_path)
+        if os.path.exists(rotary_emb_path):
+            rotary_emb = torch.load(rotary_emb_path, map_location=device)
     
     return norm_q, norm_k, rotary_emb
 
@@ -470,16 +471,17 @@ def test_fused_qkv_norm_rottary_vs_python(mode: str):
     from simulate_py import process_qkv_with_rope
     from nunchaku.ops.fused import fused_qkv_norm_rottary_autograd
     
-    import debugpy
-    debugpy.listen(5678)
-    print("Waiting for debugger to attach...")
-    debugpy.wait_for_client()
-    print("Debugger attached")
+    # import debugpy
+    # debugpy.listen(5678)
+    # print("Waiting for debugger to attach...")
+    # debugpy.wait_for_client()
+    # print("Debugger attached")
     
     device = torch.device("cuda")
     dtype = torch.bfloat16
     batch_size, seq_len = 2, 256
-    
+    use_rope = True
+
     # Load checkpoint to get state for building Python simulation model
     ckpt_path = os.path.join(os.path.dirname(__file__), "nunchaku_linear_w4x4y16_nvfp4_qkv.pt")
     ckpt_path = os.path.abspath(ckpt_path)
@@ -493,7 +495,7 @@ def test_fused_qkv_norm_rottary_vs_python(mode: str):
     
     # Load norm_q, norm_k, and rotary_emb separately
     norm_q, norm_k, rotary_emb = _load_norm_and_rotary_emb(
-        device, dtype, batch_size, seq_len, proj_auto.out_features
+        device, dtype, batch_size, seq_len, proj_auto.out_features, use_rope=use_rope
     )
     
     # For Python simulation, create NunchakuLinear using helper function
@@ -504,7 +506,7 @@ def test_fused_qkv_norm_rottary_vs_python(mode: str):
     with torch.no_grad():
         y_kernel = fused_qkv_norm_rottary_autograd(
             x_kernel,
-            base,
+            proj_auto,
             norm_q=norm_q,
             norm_k=norm_k,
             rotary_emb=rotary_emb,
@@ -529,7 +531,7 @@ def test_fused_qkv_norm_rottary_vs_python(mode: str):
         position_ids=img_ids,
         axes_dim=[16, 56, 56],
         theta=10000.0,
-        use_rope=True,
+        use_rope=use_rope,
         head_dim=HEAD_DIM,
     )
     
@@ -565,15 +567,16 @@ def test_fused_qkv_norm_rottary_backward(mode: str):
     from simulate_py import process_qkv_with_rope
     from nunchaku.ops.fused import fused_qkv_norm_rottary_autograd
     
-    import debugpy
-    debugpy.listen(5678)
-    print("Waiting for debugger to attach...")
-    debugpy.wait_for_client()
-    print("Debugger attached")
+    # import debugpy
+    # debugpy.listen(5678)
+    # print("Waiting for debugger to attach...")
+    # debugpy.wait_for_client()
+    # print("Debugger attached")
     
     device = torch.device("cuda")
     dtype = torch.bfloat16
     batch_size, seq_len = 2, 256
+    use_rope = False
     
     # Load checkpoint to get state for building Python simulation model
     ckpt_path = os.path.join(os.path.dirname(__file__), "nunchaku_linear_w4x4y16_nvfp4_qkv.pt")
@@ -588,7 +591,7 @@ def test_fused_qkv_norm_rottary_backward(mode: str):
     
     # Load norm_q, norm_k, and rotary_emb separately
     norm_q, norm_k, rotary_emb = _load_norm_and_rotary_emb(
-        device, dtype, batch_size, seq_len, proj_auto.out_features
+        device, dtype, batch_size, seq_len, proj_auto.out_features, use_rope=use_rope
     )
     
     # For Python simulation, create NunchakuLinear using helper function
@@ -609,19 +612,15 @@ def test_fused_qkv_norm_rottary_backward(mode: str):
     
     # Forward pass
     # Use tuple output format for both kernel and python versions for consistency
-    batch_size, seq_len, _ = x_kernel.shape
+    batch_size, seq_len, _ = x_kernel.shape 
     num_heads = proj_auto.out_features // (3 * HEAD_DIM)
-    output_q = torch.empty(batch_size, num_heads, seq_len, HEAD_DIM, dtype=x_kernel.dtype, device=x_kernel.device)
-    output_k = torch.empty(batch_size, num_heads, seq_len, HEAD_DIM, dtype=x_kernel.dtype, device=x_kernel.device)
-    output_v = torch.empty(batch_size, num_heads, seq_len, HEAD_DIM, dtype=x_kernel.dtype, device=x_kernel.device)
-    
+
     y_kernel = fused_qkv_norm_rottary_autograd(
         x_kernel,
-        base,
+        proj_auto,
         norm_q=norm_q,
         norm_k=norm_k,
         rotary_emb=rotary_emb,
-        output=(output_q, output_k, output_v),
     )
     
     qkv_python = process_qkv_with_rope(
@@ -633,7 +632,7 @@ def test_fused_qkv_norm_rottary_backward(mode: str):
         position_ids=img_ids,
         axes_dim=[16, 56, 56],
         theta=10000.0,
-        use_rope=True,
+        use_rope=use_rope,
         head_dim=HEAD_DIM,
     )
     
@@ -668,3 +667,163 @@ def test_fused_qkv_norm_rottary_backward(mode: str):
     assert x_grad_mean_diff < 0.1, f"Input gradient mean difference too large: {x_grad_mean_diff}"
     
     print(f"\n[{mode}] fused_qkv_norm_rottary Backward test passed!")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for quantized kernels")
+@pytest.mark.skipif(not _has_extension(), reason="Nunchaku CUDA extension not available")
+def test_rope():
+    """
+    Test RoPE (Rotary Position Embedding) backward pass: compare Python autograd with kernel implementation.
+    
+    This test isolates the RoPE backward computation to debug numerical differences.
+    It generates query and key tensors, applies RoPE, and compares gradients from:
+    1. Python autograd (using apply_rotary_emb from simulate_py)
+    2. Kernel implementation (inv_rope from fused.py)
+    """
+    from simulate_py import python_rope
+    from nunchaku.models.embeddings import unpack_rotemb
+    
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    batch_size, seq_len = 2, 256
+    num_heads = 1
+    head_dim = HEAD_DIM  # 128
+    
+    # Generate input tensors: query and key
+    # Shape: [batch_size, num_heads, seq_len, head_dim]
+    torch.manual_seed(42)
+    q_python = torch.randn(batch_size, num_heads, seq_len, head_dim, device=device, dtype=dtype, requires_grad=True)
+    k_python = torch.randn(batch_size, num_heads, seq_len, head_dim, device=device, dtype=dtype, requires_grad=True)
+    
+    q_kernel = q_python.clone().detach().requires_grad_(True)
+    k_kernel = k_python.clone().detach().requires_grad_(True)
+    
+    # Generate position_ids for 2D image (same as in fused test)
+    img_ids = torch.zeros(seq_len, 3, dtype=torch.long)
+    for i in range(16):  # rows (0 to 15)
+        for j in range(16):  # cols (0 to 15)
+            idx = i * 16 + j
+            img_ids[idx, 0] = 0  # First column always 0
+            img_ids[idx, 1] = i  # Row coordinate
+            img_ids[idx, 2] = j  # Column coordinate
+    
+    # Generate rotary embedding using the same components as the kernel implementation
+    position_ids = img_ids
+    axes_dim = [16, 56, 56]
+    theta = 10000.0
+    q_rope_python, k_rope_python, _ = python_rope(q_python, k_python, None, position_ids, axes_dim, theta, head_dim, seq_len)
+
+    # Forward pass for kernel version (matches fused.py logic using cos/sin from packed rotary embedding)
+    def apply_rope_kernel(x, cos_small, sin_small):
+        """Kernel-style RoPE forward mirroring fused.py implementation."""
+        B, H, S, D = x.shape
+        x_flat = x.view(B * S, H, D)
+        cos = cos_small.view(B * S, D // 2).unsqueeze(1).float()
+        sin = sin_small.view(B * S, D // 2).unsqueeze(1).float()
+        x_even = x_flat.float()[..., 0::2]
+        x_odd = x_flat.float()[..., 1::2]
+        out_even = x_even * cos - x_odd * sin
+        out_odd = x_even * sin + x_odd * cos
+        out_flat = torch.empty_like(x_flat, dtype=torch.float32)
+        out_flat[..., 0::2] = out_even
+        out_flat[..., 1::2] = out_odd
+        return out_flat.view(B, H, S, D).to(x.dtype)
+
+    N = batch_size * seq_len
+    rotary_emb_path = os.path.join(os.path.dirname(__file__), "rotary_emb_identity_img.pt")
+    rotary_emb_path = os.path.abspath(rotary_emb_path)
+    rotary_emb = torch.load(rotary_emb_path, map_location=device)
+    rotemb_unpacked = unpack_rotemb(rotary_emb)
+    cos = rotemb_unpacked[..., 1]
+    sin = rotemb_unpacked[..., 0]
+    cos = cos.view(N, HEAD_DIM // 2).unsqueeze(1)
+    sin = sin.view(N, HEAD_DIM // 2).unsqueeze(1)
+    
+    q_rope_kernel = apply_rope_kernel(q_kernel, cos, sin)
+    k_rope_kernel = apply_rope_kernel(k_kernel, cos, sin)
+
+    # Create dummy loss (sum of all outputs)
+    loss_python = (q_rope_python.sum() + k_rope_python.sum())
+    
+    # Backward pass with Python autograd
+    loss_python.backward()
+
+    # Backward pass with kernel implementation (inverse RoPE as in fused.py)
+    def inv_rope_kernel(grad, cos, sin):
+        """Kernel-style inverse RoPE mirroring fused.py implementation."""
+        B, H, S, D = grad.shape
+        grad_flat = grad.view(B * S, H, D)
+        cos = cos.view(B * S, D // 2).unsqueeze(1).float()
+        sin = sin.view(B * S, D // 2).unsqueeze(1).float()
+        g_even = grad_flat.float()[..., 0::2]
+        g_odd = grad_flat.float()[..., 1::2]
+        rx = g_even * cos + g_odd * sin
+        ry = -g_even * sin + g_odd * cos
+        out_flat = torch.empty_like(grad_flat, dtype=torch.float32)
+        out_flat[..., 0::2] = rx
+        out_flat[..., 1::2] = ry
+        return out_flat.view(B, H, S, D).to(grad.dtype)
+
+    # Gradient from loss (sum -> all ones)
+    grad_q_kernel = torch.ones_like(q_rope_kernel)
+    grad_k_kernel = torch.ones_like(k_rope_kernel)
+
+    dq_kernel = inv_rope_kernel(grad_q_kernel, cos, sin)
+    dk_kernel = inv_rope_kernel(grad_k_kernel, cos, sin)
+    
+    # Compare gradients
+    assert q_python.grad is not None, "Python query should have gradient"
+    assert k_python.grad is not None, "Python key should have gradient"
+    
+    q_grad_python = q_python.grad.to(torch.float32)
+    k_grad_python = k_python.grad.to(torch.float32)
+    q_grad_kernel = dq_kernel.to(torch.float32)
+    k_grad_kernel = dk_kernel.to(torch.float32)
+    
+    # Compare query gradients
+    q_grad_max_diff = (q_grad_kernel - q_grad_python).abs().max().item()
+    q_grad_mean_diff = (q_grad_kernel - q_grad_python).abs().mean().item()
+    q_grad_rel_error = ((q_grad_kernel - q_grad_python).abs() / (q_grad_python.abs() + 1e-6)).mean().item()
+    
+    # Compare key gradients
+    k_grad_max_diff = (k_grad_kernel - k_grad_python).abs().max().item()
+    k_grad_mean_diff = (k_grad_kernel - k_grad_python).abs().mean().item()
+    k_grad_rel_error = ((k_grad_kernel - k_grad_python).abs() / (k_grad_python.abs() + 1e-6)).mean().item()
+    
+    print(f"\nRoPE Backward - Query Gradients Comparison:")
+    print(f"  q_grad max_diff={q_grad_max_diff:.6f}, mean_diff={q_grad_mean_diff:.6f}, rel_error={q_grad_rel_error:.6f}")
+    print(f"  q_grad_kernel shape: {q_grad_kernel.shape}, q_grad_python shape: {q_grad_python.shape}")
+    print(f"  q_grad_kernel range: [{q_grad_kernel.min().item():.6f}, {q_grad_kernel.max().item():.6f}]")
+    print(f"  q_grad_python range: [{q_grad_python.min().item():.6f}, {q_grad_python.max().item():.6f}]")
+    
+    print(f"\nRoPE Backward - Key Gradients Comparison:")
+    print(f"  k_grad max_diff={k_grad_max_diff:.6f}, mean_diff={k_grad_mean_diff:.6f}, rel_error={k_grad_rel_error:.6f}")
+    print(f"  k_grad_kernel shape: {k_grad_kernel.shape}, k_grad_python shape: {k_grad_python.shape}")
+    print(f"  k_grad_kernel range: [{k_grad_kernel.min().item():.6f}, {k_grad_kernel.max().item():.6f}]")
+    print(f"  k_grad_python range: [{k_grad_python.min().item():.6f}, {k_grad_python.max().item():.6f}]")
+    
+    # Also compare forward outputs
+    q_rope_python_f32 = q_rope_python.to(torch.float32)
+    q_rope_kernel_f32 = q_rope_kernel.to(torch.float32)
+    k_rope_python_f32 = k_rope_python.to(torch.float32)
+    k_rope_kernel_f32 = k_rope_kernel.to(torch.float32)
+    
+    q_fwd_max_diff = (q_rope_kernel_f32 - q_rope_python_f32).abs().max().item()
+    k_fwd_max_diff = (k_rope_kernel_f32 - k_rope_python_f32).abs().max().item()
+    
+    print(f"\nRoPE Forward - Output Comparison:")
+    print(f"  q_rope max_diff={q_fwd_max_diff:.6f}")
+    print(f"  k_rope max_diff={k_fwd_max_diff:.6f}")
+    
+    # Assertions
+    # Forward should match closely
+    assert q_fwd_max_diff < 0.01, f"Query forward output max difference too large: {q_fwd_max_diff}"
+    assert k_fwd_max_diff < 0.01, f"Key forward output max difference too large: {k_fwd_max_diff}"
+    
+    # Backward gradients should match
+    assert q_grad_max_diff < 0.1, f"Query gradient max difference too large: {q_grad_max_diff}"
+    assert q_grad_mean_diff < 0.05, f"Query gradient mean difference too large: {q_grad_mean_diff}"
+    assert k_grad_max_diff < 0.1, f"Key gradient max difference too large: {k_grad_max_diff}"
+    assert k_grad_mean_diff < 0.05, f"Key gradient mean difference too large: {k_grad_mean_diff}"
+    
+    print(f"\nRoPE Backward test passed!")

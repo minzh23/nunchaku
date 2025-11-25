@@ -1,6 +1,6 @@
 import os
 import sys
-
+import numpy as np
 import pytest
 import torch
 
@@ -118,10 +118,22 @@ def _load_nvfp4_state_and_build(state: dict, mode: str, device: torch.device, dt
                 auto.lora_up_bw.copy_(torch.randn(out_features, rank, device=device, dtype=dtype))
         # Optional per-channel backward wcscales not present in checkpoint; leave None
 
-    constant = torch.ones(batch_size, seq_len, in_features, device=device, dtype=dtype)
-    random = torch.randn(batch_size, seq_len, in_features, device=device, dtype=dtype)
-    x = constant * 0.5
-    # x = random * 2
+    # num_groups = in_features // GROUP_SIZE
+    # x = torch.zeros(batch_size, seq_len, in_features, device=device, dtype=dtype)
+    # for b in range(batch_size):
+    #     for s in range(seq_len):
+    #         row_id = b * seq_len + s  # treat batch*seq as contiguous rows
+    #         for group_idx in range(num_groups):
+    #             start = group_idx * GROUP_SIZE
+    #             end = start + GROUP_SIZE
+    #             value = (row_id * num_groups + group_idx + 1) * 0.01
+    #             x[b, s, start:end] = value
+    #         if in_features % GROUP_SIZE != 0:
+    #             start = num_groups * GROUP_SIZE
+    #             value = (row_id * num_groups + num_groups + 1) * 0.01
+    #             x[b, s, start:] = value
+    x = torch.randn(batch_size, seq_len, in_features, device=device, dtype=dtype)
+    # x = torch.ones(batch_size, seq_len, in_features, device=device, dtype=dtype) * 10
     return base, auto, x
 
 from simulate_py import NunchakuLinear
@@ -270,9 +282,9 @@ def test_simulate_py_vs_kernel_nvfp4(mode: str):
     y_sim = sim_model(x_sim).to(torch.float32)
     
     # Compare results
-    max_diff = (y_sim - y_ref).abs().max().item()
-    mean_diff = (y_sim - y_ref).abs().mean().item()
-    rel_error = ((y_sim - y_ref).abs() / (y_ref.abs() + 1e-6)).mean().item()
+    max_diff = (y_ref - y_sim).abs().max().item()
+    mean_diff = (y_ref - y_sim).abs().mean().item()
+    rel_error = ((y_ref - y_sim).abs() / (y_sim.abs() + 1e-6)).mean().item()
     
     print(f"\n[{mode}] simulate_py vs Kernel:")
     print(f"  max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}, rel_error={rel_error:.6f}")
@@ -682,6 +694,12 @@ def test_rope():
     """
     from simulate_py import python_rope
     from nunchaku.models.embeddings import unpack_rotemb
+    
+    import debugpy
+    debugpy.listen(5678)
+    print("Waiting for debugger to attach...")
+    debugpy.wait_for_client()
+    print("Debugger attached")
     
     device = torch.device("cuda")
     dtype = torch.bfloat16

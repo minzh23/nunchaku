@@ -330,7 +330,7 @@ class ActivationQuantSTE(torch.autograd.Function):
         if is_nvfp4:
             # Directly convert to float8 without double quantization
             quantized_oscales_fp8 = oscales.to(torch.float8_e4m3fn)
-            # print(f"quantized_oscales_fp8: {quantized_oscales_fp8.T}, shape: {quantized_oscales_fp8.T.shape}")
+            np.savetxt("python_ascales.txt", quantized_oscales_fp8.T.to(torch.float32).cpu().numpy(), fmt="%.7f")
             # Set meta_scale to 1.0 to skip scaling in unquantize
             meta_scale_fp32 = torch.tensor(1.0, dtype=torch.float32, device=oscales.device)
             dq_tuple = (quantized_oscales_fp8, meta_scale_fp32)

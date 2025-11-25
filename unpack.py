@@ -172,3 +172,40 @@ def unpack_micro_scale(
     scale = scale.to(dtype=torch.bfloat16)
 
     return scale
+
+def unpack_act_scale(
+    packed_scale: torch.Tensor, 
+    n: int, 
+    group_size: int
+) -> torch.Tensor:
+    if packed_scale.dtype == torch.bfloat16:
+        packed_scale = packed_scale.to(torch.float8_e4m3fn)
+    assert packed_scale.dtype == torch.float8_e4m3fn, f"Packed micro scale must be float8_e4m3fn, now is {packed_scale.dtype}"
+    assert group_size == 16, "Currently only support group size 16 for micro-scale unpacking."
+
+    s_pack_size = 1
+    num_s_lanes = 4 * 8
+    num_s_packs = ceil_divide(32, s_pack_size * num_s_lanes)
+    warp_s = num_s_packs * num_s_lanes * s_pack_size
+    assert warp_s == 32
+    num_warps = 8
+    num_k_groups = packed_scale.numel() // n
+    shape_after_permute = (
+        n // (warp_s * num_warps),
+        num_k_groups // (64 // group_size),
+        num_warps,
+        num_s_packs,
+        8,
+        4,
+        s_pack_size,
+        64 // group_size
+    )
+
+    scale = packed_scale.view(shape_after_permute)
+    inverse_permute = (0, 2, 3, 6, 5, 4, 1, 7)
+    scale = scale.permute(*inverse_permute).contiguous()
+
+    scale = scale.view(n, -1)
+    scale = scale.to(dtype=torch.bfloat16)
+
+    return scale
